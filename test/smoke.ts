@@ -2,21 +2,39 @@
  * Smoke test for the event-bridge protocol.
  * Run with: bun test/smoke.ts
  *
- * Uses a fake opencode HTTP server so no real model call is made.
- * Covers three invariants:
+ * Uses a fake opencode 2.x HTTP server so no real model call is made.
+ * Covers eleven invariants:
  *
- *  1. prose     — role filter, buffering, dual event shapes, snapshot diff.
+ *  1. prose     — other sessions ignored; the final text completes the deltas.
  *  2. toolcall  — gating sees '<', buffered, tool emitted, no text events.
  *  3. mixed     — tool-capable turn: hasTool=true buffers all text so NO
  *                 text_start/text_delta/text_end events appear and no text
  *                 block containing preamble/XML leaks into done.message.content;
- *                 reasoning flushed from pendingReasoningDeltas via thinking_*;
- *                 tool call detected at session.idle; done(toolUse).
+ *                 reasoning goes through thinking_*; done(toolUse).
+ *  4. gate      — the session uses the bridge agent, which runs no tool but
+ *                 keeps shell/read advertised (anomalyco/opencode#49723: the
+ *                 Zen free tier rejects a request whose tools array lacks
+ *                 them).
+ *  5. error     — a failed execution ends the turn with opencode's message,
+ *                 not an empty done(stop).
+ *  6. retry     — a retry that needs the user (free-tier limit) ends the turn
+ *                 and interrupts the session; a plain backoff retry does not.
+ *  7. longwait  — a retry an hour away ends the turn.
+ *  8. cutoff    — a stream that closes mid-reply is an error, not a reply.
+ *  9. native    — calls to opencode's own read and shell become OMP calls, and
+ *                 the session is interrupted while they wait for approval.
+ * 10. nativeoff — without the matching OMP tool the call is rejected and the
+ *                 model's own reply stands.
+ * 11. noserve   — a server that exits at once ends the turn with its own error,
+ *                 not the start timeout.
  *
  * Between cases the singleton server is killed via the captured
  * `session_shutdown` handler so each case spawns a fresh child inheriting
  * the updated FAKE_OC_MODE env var.
  */
+import { readFileSync, rmSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { Api, Context, Model, Tool } from "@oh-my-pi/pi-ai";
@@ -28,6 +46,8 @@ import openCodeOmpExtension from "../src/index.ts";
 // ---------------------------------------------------------------------------
 
 process.env.OPENCODE_OMP_BIN = join(import.meta.dirname, "fake-opencode.ts");
+const fixturesPath = join(tmpdir(), `opencode-omp-fixtures-${process.pid}.json`);
+process.env.FAKE_OC_FIXTURES = fixturesPath;
 
 // ---------------------------------------------------------------------------
 // Capture streamSimple and event handlers
@@ -59,7 +79,7 @@ if (!streamSimple) throw new Error("registerProvider was not called");
 const model = {
   api: "opencode-cli-runner" as Api,
   provider: "opencode-cli",
-  id: "opencode/deepseek-v4-flash-free",
+  id: "opencode/test-free",
 } as unknown as Model<Api>;
 
 /** No tools — gating buffer and streaming paths. */
@@ -127,6 +147,39 @@ const contextWithTools: Context = {
   console.log(`✓ prose: start → delta(×${deltaIdxs.length}: ${JSON.stringify(deltas)}) → end("${finalText}") → done(stop)`);
 }
 
+// ---------------------------------------------------------------------------
+// Path 1b: gate (view of the requests the fake recorded during the prose turn)
+// ---------------------------------------------------------------------------
+
+{
+  const { session, prompt, agentFile, config } = JSON.parse(readFileSync(fixturesPath, "utf8")) as {
+    session: { agent?: string; model?: unknown; location?: { directory?: string } };
+    prompt: { text?: string };
+    agentFile: string;
+    config?: unknown;
+  };
+  if (session.agent !== "omp-model") throw new Error(`gate: session agent="${String(session.agent)}"`);
+  if (JSON.stringify(session.model) !== '{"providerID":"opencode","id":"test-free"}')
+    throw new Error(`gate: session model=${JSON.stringify(session.model)}`);
+  if (!session.location?.directory) throw new Error("gate: session has no location, so the agent file is not loaded");
+  if (!prompt.text?.includes("USER:\nhello")) throw new Error(`gate: prompt text=${JSON.stringify(prompt.text)}`);
+
+  // Deny everything but shell and read, which ask: that keeps both in the request, as the Zen free tier requires.
+  // The policy keeps the user's saved approvals from answering for the bridge.
+  const rules = agentFile.split("\n").filter((line) => line.startsWith("  - {"));
+  const expected = [
+    '  - { action: "*", resource: "*", effect: deny }',
+    '  - { action: shell, resource: "*", effect: ask }',
+    '  - { action: read, resource: "*", effect: ask }',
+    '  - { action: external_directory, resource: "*", effect: ask }',
+  ];
+  if (rules.join("\n") !== expected.join("\n")) throw new Error(`gate: agent permissions changed:\n${agentFile}`);
+  if (JSON.stringify(config) !== '{"policies":[{"action":"experimental.tool.auto","resource":"*","effect":"deny"}]}')
+    throw new Error(`gate: server config=${JSON.stringify(config)}`);
+
+  console.log("✓ gate: bridge agent and model selected; shell/read advertised but never approved");
+}
+
 await eventHandlers.get("session_shutdown")?.();
 process.env.FAKE_OC_MODE = "toolcall";
 
@@ -169,9 +222,7 @@ process.env.FAKE_OC_MODE = "mixed";
 // Path 3: mixed (tools in context → hasTool=true)
 //
 //  What this covers:
-//  • reasoning delta arrives BEFORE assistant message.updated → buffered in
-//    pendingReasoningDeltas → flushed on message.updated confirmation
-//  • second reasoning delta via snapshot diff (updated-shape, no delta field)
+//  • a reasoning delta, then the fragment's final text, which adds the rest
 //  • thinking_start / thinking_delta(×2) / thinking_end fire
 //  • NO text_start / text_delta / text_end (hasTool buffers all text)
 //  • done.message.content has no text block containing preamble or XML —
@@ -233,12 +284,9 @@ process.env.FAKE_OC_MODE = "mixed";
   if (!types.includes("thinking_end"))
     throw new Error("mixed: missing thinking_end");
 
-  // Pre-confirmation reasoning (buffered in pendingReasoningDeltas, flushed).
-  if (!thinkingDeltas.join("").includes("The user wants to explore"))
-    throw new Error(`mixed: pre-confirmation reasoning missing from thinking_delta: ${JSON.stringify(thinkingDeltas)}`);
-  // Snapshot-diff reasoning (derived from part.text without delta field).
-  if (!thinkingDeltas.join("").includes("I should read it"))
-    throw new Error(`mixed: snapshot-diff reasoning missing from thinking_delta: ${JSON.stringify(thinkingDeltas)}`);
+  // The streamed delta, then only what the fragment's final text added to it.
+  if (thinkingDeltas.join("") !== "The user wants to explore the repo. I should read it.")
+    throw new Error(`mixed: reasoning deltas ${JSON.stringify(thinkingDeltas)}`);
 
   // ── Tool call emitted cleanly ─────────────────────────────────────────────
   if (!types.includes("toolcall_end"))
@@ -251,7 +299,141 @@ process.env.FAKE_OC_MODE = "mixed";
   console.log(`✓ mixed: thinking_delta(×${thinkingDeltas.length}) → no text_* → toolcall_end(${toolName}) → done(toolUse)`);
 }
 
+/** Every event of one turn; fails the test if the turn has not ended within 5s. */
+async function drain(stream: AsyncIterable<unknown>, label: string): Promise<Record<string, unknown>[]> {
+  const events: Record<string, unknown>[] = [];
+  const { promise: deadline, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(() => reject(new Error(`${label}: the turn did not end within 5s`)), 5_000);
+  const read = (async () => { for await (const ev of stream) events.push(ev as Record<string, unknown>); })();
+  try { await Promise.race([read, deadline]); } finally { clearTimeout(timer); }
+  return events;
+}
+
+/** The error text of a turn's `error` event; fails the test when the turn did not end in one. */
+function turnError(events: Record<string, unknown>[], label: string): string {
+  const types = events.map((e) => e.type as string);
+  const failure = events.find((e) => e.type === "error");
+  if (!failure) throw new Error(`${label}: expected an error event, got ${JSON.stringify(types)}`);
+  if (types.includes("done")) throw new Error(`${label}: a failed turn also ended as done: ${JSON.stringify(types)}`);
+  if (failure.reason !== "error") throw new Error(`${label}: error.reason="${failure.reason}"`);
+  return (failure.error as Record<string, unknown>).errorMessage as string;
+}
+
+await eventHandlers.get("session_shutdown")?.();
+process.env.FAKE_OC_MODE = "error";
+
+// ---------------------------------------------------------------------------
+// Path 4: error (opencode reports a failed execution)
+// ---------------------------------------------------------------------------
+
+{
+  const message = turnError(await drain(streamSimple(model, context), "error"), "error");
+  if (message !== "opencode: Model not found: opencode/no-such-model")
+    throw new Error(`error: errorMessage="${message}"`);
+  console.log(`✓ error: session.execution.failed → error("${message}")`);
+}
+
+await eventHandlers.get("session_shutdown")?.();
+process.env.FAKE_OC_MODE = "retry";
+const callsDir = await mkdtemp(join(tmpdir(), "opencode-omp-smoke-"));
+process.env.FAKE_OC_CALLS = join(callsDir, "calls.txt");
+
+// ---------------------------------------------------------------------------
+// Path 5: retry with an action (free-tier limit; the stream stays open)
+// ---------------------------------------------------------------------------
+
+{
+  const message = turnError(await drain(streamSimple(model, context), "retry"), "retry");
+  const expected = "opencode: Free usage limit reached.";
+  if (message !== expected) throw new Error(`retry: errorMessage="${message}", expected "${expected}"`);
+
+  // The session is released after the turn ends: interrupt first, since a DELETE leaves the retry loop running.
+  let calls = "";
+  for (let i = 0; i < 40 && !calls.includes("delete"); i++) {
+    await Bun.sleep(50);
+    calls = await readFile(process.env.FAKE_OC_CALLS, "utf8").catch(() => "");
+  }
+  if (calls !== "interrupt\ndelete\n") throw new Error(`retry: session release calls ${JSON.stringify(calls)}, expected interrupt then delete`);
+  console.log(`✓ retry: free-tier retry → error("${message}") → interrupt, delete`);
+}
+
+delete process.env.FAKE_OC_CALLS;
+await rm(callsDir, { recursive: true, force: true });
+
+// ---------------------------------------------------------------------------
+// Paths 7, 8 and 11: a retry an hour away, an event stream cut mid-reply, and
+// a server that does not start
+// ---------------------------------------------------------------------------
+
+for (const [mode, expected] of [
+  ["longwait", "opencode: Rate limit exceeded"],
+  ["cutoff", "opencode: the event stream ended before the turn did"],
+  ["noserve", "opencode serve exited with code 1 before it was ready: Error: Failed to start server. Is port 0 in use?"],
+] as const) {
+  await eventHandlers.get("session_shutdown")?.();
+  process.env.FAKE_OC_MODE = mode;
+  const message = turnError(await drain(streamSimple(model, context), mode), mode);
+  if (message !== expected) throw new Error(`${mode}: errorMessage="${message}"`);
+  console.log(`✓ ${mode}: error("${message}")`);
+}
+
+// ---------------------------------------------------------------------------
+// Paths 9 and 10: the model calls opencode's own tools instead of writing a marker
+// ---------------------------------------------------------------------------
+
+{
+  await eventHandlers.get("session_shutdown")?.();
+  process.env.FAKE_OC_MODE = "native";
+  const nativeCallsDir = await mkdtemp(join(tmpdir(), "opencode-omp-smoke-"));
+  process.env.FAKE_OC_CALLS = join(nativeCallsDir, "calls.txt");
+  const bash = { name: "bash", description: "Run a command", parameters: { type: "object", properties: { command: { type: "string" } } } };
+  const withBash: Context = { ...contextWithTools, tools: [...contextWithTools.tools!, bash] as Tool[] };
+
+  const events = await drain(streamSimple(model, withBash), "native");
+  const calls = events.filter((e) => e.type === "toolcall_end").map((e) => {
+    const { name, arguments: args } = e.toolCall as Record<string, unknown>;
+    return { name, args };
+  });
+  const expected = [
+    { name: "read", args: { path: "src/a.ts", offset: 5 } },
+    { name: "read", args: { path: "/etc/hostname" } },
+    { name: "bash", args: { command: "cd '/tmp/it'\\''s' && ls", timeout: 2 } },
+  ];
+  if (JSON.stringify(calls) !== JSON.stringify(expected)) throw new Error(`native: tool calls ${JSON.stringify(calls)}`);
+  const last = events.at(-1)!;
+  if (last.type !== "done" || last.reason !== "toolUse") throw new Error(`native: ended as ${JSON.stringify(last.type)} ${String(last.reason)}`);
+  if (JSON.stringify(last.message).includes("Permission denied")) throw new Error("native: opencode's denial leaked into the reply");
+
+  let released = "";
+  for (let i = 0; i < 40 && !released.includes("delete"); i++) {
+    await Bun.sleep(50);
+    released = await readFile(process.env.FAKE_OC_CALLS, "utf8").catch(() => "");
+  }
+  if (released !== "interrupt\ndelete\n") throw new Error(`native: session release calls ${JSON.stringify(released)}`);
+  delete process.env.FAKE_OC_CALLS;
+  await rm(nativeCallsDir, { recursive: true, force: true });
+  console.log("✓ native: opencode read/shell calls → toolcall_end(read, read, bash) → done(toolUse) → interrupt, delete");
+}
+
+{
+  await eventHandlers.get("session_shutdown")?.();
+  process.env.FAKE_OC_MODE = "nativeoff";
+  const nativeCallsDir = await mkdtemp(join(tmpdir(), "opencode-omp-smoke-"));
+  process.env.FAKE_OC_CALLS = join(nativeCallsDir, "calls.txt");
+  const events = await drain(streamSimple(model, contextWithTools), "nativeoff");
+  const last = events.at(-1)!;
+  if (events.some((e) => e.type === "toolcall_end")) throw new Error("nativeoff: called a tool OMP does not offer");
+  if (last.type !== "done" || last.reason !== "stop" || !JSON.stringify(last.message).includes("No shell here."))
+    throw new Error(`nativeoff: ended as ${JSON.stringify(last)}`);
+  const replies = await readFile(process.env.FAKE_OC_CALLS, "utf8");
+  if (!replies.startsWith("per-1 reject Permission denied: shell\n")) throw new Error(`nativeoff: calls ${JSON.stringify(replies)}`);
+  delete process.env.FAKE_OC_CALLS;
+  await rm(nativeCallsDir, { recursive: true, force: true });
+  console.log("✓ nativeoff: no OMP bash → call rejected → the model's reply, done(stop)");
+}
+
 // Kill server so the process exits cleanly.
 await eventHandlers.get("session_shutdown")?.();
+rmSync(fixturesPath, { force: true });
 
 console.log("\nAll smoke tests passed.");
