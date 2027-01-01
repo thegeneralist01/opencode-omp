@@ -187,7 +187,9 @@ async function discoverModels(): Promise<{
     return { models: [...new Set(configured)], time: Date.now(), error: undefined };
   }
   try {
-    const result = await runCapture(["models", "opencode"]);
+    // opencode 2.x `models` takes no provider argument and rejects one; the stdout filter below keeps the
+    // `opencode/` lines on 1.x and 2.x alike.
+    const result = await runCapture(["models"]);
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || `opencode models exited with code ${result.code}`);
     }
