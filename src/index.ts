@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -39,6 +40,20 @@ const DEFAULT_MAX_TOKENS = 16_384;
 const DISCOVERY_TIMEOUT_MS = 8_000;
 const SERVER_START_TIMEOUT_MS = 12_000;
 const STDERR_LIMIT = 20_000;
+/** opencode's own backoff waits seconds; a longer wait is a rate limit the turn should not sit through. */
+const RETRY_WAIT_LIMIT_MS = 60_000;
+/** Retries after one of these only succeed once the user changes plan, model or budget. */
+const USER_ACTION_ERRORS: Record<string, true> = {
+  "provider.free-limit": true,
+  "provider.go-access": true,
+  "provider.go-active": true,
+  "provider.go-limit": true,
+  "provider.budget-limit": true,
+  "provider.model-budget-limit": true,
+  "provider.chatgpt-limit": true,
+  "provider.chatgpt-workspace-limit": true,
+  "provider.quota": true,
+};
 
 const DEFAULT_FREE_MODELS = [
   "opencode/deepseek-v4-flash-free",
@@ -47,11 +62,6 @@ const DEFAULT_FREE_MODELS = [
   "opencode/big-pickle",
 ];
 
-const DISABLED_TOOLS: Record<string, false> = {
-  bash: false, edit: false, read: false, glob: false, grep: false,
-  list: false, task: false, webfetch: false, websearch: false, todowrite: false,
-};
-
 // ---------------------------------------------------------------------------
 // Named types
 // ---------------------------------------------------------------------------
@@ -59,41 +69,39 @@ const DISABLED_TOOLS: Record<string, false> = {
 interface OcServer {
   url: string;
   proc: ChildProcess;
+  /** The server rejects a request without its password; each spawn gets a fresh one. */
+  headers: Record<string, string>;
+  dir: string;
 }
 
-interface OcPartDelta {
-  sessionID: string;
-  messageID: string;
-  partID: string;
-  field: string;
-  delta: string;
-}
-
-interface OcPartRef {
-  id: string;
-  type: string;
-  sessionID: string;
-  messageID: string;
-  text?: string;
-}
-
-interface OcPartUpdatedProps {
-  part: OcPartRef;
+/** The `data` of the `/api/event` events this bridge reads; each event type fills its own fields. */
+interface OcEventData {
+  sessionID?: string;
+  assistantMessageID?: string;
+  ordinal?: number;
   delta?: string;
+  text?: string;
+  /** `session.retry.scheduled`: when the next attempt starts, epoch ms. */
+  at?: number;
+  reason?: string;
+  error?: { type?: string; message?: string };
+  /** `session.tool.*`: the call's id; `input.started` carries its name, `called` its parsed input. */
+  id?: string;
+  name?: string;
+  input?: unknown;
+  /** `permission.asked`: what is asked (`id` is the request's), and the tool call that asks. */
+  action?: string;
+  source?: { id?: string };
 }
 
-interface OcMessageInfo {
-  id: string;
-  role: string;
-  sessionID: string;
+interface OcEvent {
+  type: string;
+  data: OcEventData;
 }
 
-interface OcMessageUpdated {
-  info: OcMessageInfo;
-}
-
-interface OcSessionIdle {
-  sessionID: string;
+/** The turn's error text for a failure or retry opencode reported on its session. */
+function sessionErrorText(data: OcEventData): string {
+  return `opencode: ${data.error?.message ?? data.error?.type ?? "unknown error"}`;
 }
 
 type NotifyFn = (msg: string, level?: "error" | "info" | "warning") => void;
@@ -187,7 +195,9 @@ async function discoverModels(): Promise<{
     return { models: [...new Set(configured)], time: Date.now(), error: undefined };
   }
   try {
-    const result = await runCapture(["models", "opencode"]);
+    // `models` takes no provider argument; the stdout filter below keeps the `opencode/` lines.
+    // Without --standalone it starts opencode's background service, which outlives OMP.
+    const result = await runCapture(["models", "--standalone"]);
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || `opencode models exited with code ${result.code}`);
     }
@@ -245,48 +255,52 @@ async function refreshModels(
 // Server management
 // ---------------------------------------------------------------------------
 
+// The Zen free tier rejects a request whose tools array lacks `bash` or `read`
+// (anomalyco/opencode#49723): a flat `deny` — and the request-level
+// `tools: { bash: false }` map this extension used to send — remove the tool
+// from the outgoing request entirely (opencode's Permission.disabled() hides a
+// tool when its last matching rule is pattern `*` with action `deny`).
+// `ask` keeps both advertised and holds a call until the bridge has handed it
+// to OMP and stopped the session; a denial would go back to the model in
+// another request.
 const AGENT_INSTRUCTIONS = `---
-description: Text-only OMP bridge agent. OpenCode tools are denied; OMP tool calls are emitted as text markers.
+description: Text-only OMP bridge agent. OpenCode tools never run; OMP tool calls are emitted as text markers.
 mode: primary
-permission:
-  read: deny
-  edit: deny
-  glob: deny
-  grep: deny
-  list: deny
-  bash: deny
-  task: deny
-  external_directory: deny
-  todowrite: deny
-  webfetch: deny
-  websearch: deny
-  lsp: deny
-  skill: deny
-  question: deny
-  doom_loop: deny
+permissions:
+  - { action: "*", resource: "*", effect: deny }
+  - { action: shell, resource: "*", effect: ask }
+  - { action: read, resource: "*", effect: ask }
+  - { action: external_directory, resource: "*", effect: ask }
 ---
 You are the OpenCode side of an OMP coding agent bridge. OpenCode tools are disabled. Reply in plain text, or emit <omp_tool_call>{"name":"...","arguments":{...}}</omp_tool_call> exactly when the prompt asks you to request an OMP tool.
 `;
+
+// Without this policy, an "Allow always" the user once saved in opencode answers an `ask`, and the tool runs.
+const SERVER_CONFIG = JSON.stringify({
+  policies: [{ action: "experimental.tool.auto", resource: "*", effect: "deny" }],
+});
 
 async function ensureAgentDir(): Promise<string> {
   if (ocAgentDir) return ocAgentDir;
   const dir = await mkdtemp(join(tmpdir(), "opencode-omp-"));
   await mkdir(join(dir, ".opencode", "agents"), { recursive: true });
   await writeFile(join(dir, ".opencode", "agents", `${AGENT_ID}.md`), AGENT_INSTRUCTIONS, "utf8");
+  await writeFile(join(dir, ".opencode", "opencode.json"), SERVER_CONFIG, "utf8");
   ocAgentDir = dir;
   return dir;
 }
 
-async function ensureServer(): Promise<string> {
-  if (ocServer) return ocServer.url;
+async function ensureServer(): Promise<OcServer> {
+  if (ocServer) return ocServer;
 
   const dir = await ensureAgentDir();
-  const port = 49000 + Math.floor(Math.random() * 5000);
+  const password = randomBytes(24).toString("hex");
   const { promise, resolve, reject } = Promise.withResolvers<string>();
 
-  const proc = spawn(opencodeBin(), ["serve", `--port=${port}`], {
+  // Port 0: opencode takes a free one and prints it. A port picked here could already be in use.
+  const proc = spawn(opencodeBin(), ["serve", "--port=0"], {
     cwd: dir,
-    env: { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
+    env: { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1", OPENCODE_PASSWORD: password },
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -300,12 +314,21 @@ async function ensureServer(): Promise<string> {
     const match = chunk.match(/on\s+(https?:\/\/[^\s]+)/);
     if (match) { clearTimeout(timer); resolve(match[1]); }
   });
+  let stderr = "";
+  proc.stderr!.setEncoding("utf8");
+  proc.stderr!.on("data", (chunk: string) => { if (stderr.length < 500) stderr += chunk; });
   proc.on("error", (err) => { clearTimeout(timer); reject(err); });
   proc.on("exit", () => { ocServer = undefined; });
+  // `close` comes after the last stderr chunk. Once the server is up, rejecting has no effect.
+  proc.on("close", (code) => {
+    clearTimeout(timer);
+    reject(new Error(`opencode serve exited with code ${code} before it was ready: ${stderr.trim().slice(0, 500)}`));
+  });
 
   const url = await promise;
-  ocServer = { url, proc };
-  return url;
+  const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+  ocServer = { url, proc, dir, headers: { Authorization: authorization, "Content-Type": "application/json" } };
+  return ocServer;
 }
 
 function stopServer(): void {
@@ -429,7 +452,36 @@ OUTPUT RULES — follow exactly:
   return sections.join("\n\n---\n\n");
 }
 
-function parseToolCalls(text: string): Array<{ name: string; arguments: Record<string, unknown> }> {
+interface OmpToolCall {
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * The OMP call that a call to one of opencode's own tools stands for. Models pick the advertised `read` and
+ * `shell` although the prompt says not to; opencode never runs them, so the bridge hands the call to OMP instead.
+ * opencode tells the model that `serverDir` is the working directory, so paths inside it are relative to OMP's.
+ */
+function ompCallFor(name: string | undefined, input: unknown, serverDir: string): OmpToolCall | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+  const local = (path: string): string => {
+    const inside = relative(serverDir, path);
+    return isAbsolute(path) && inside !== ".." && !inside.startsWith("../") ? inside || "." : path;
+  };
+  if (name === "read" && "path" in input && typeof input.path === "string") {
+    return { name: "read", arguments: { ...input, path: local(input.path) } };
+  }
+  if (name === "shell" && "command" in input && typeof input.command === "string") {
+    const workdir = "workdir" in input && typeof input.workdir === "string" ? local(input.workdir) : ".";
+    const command = workdir === "." ? input.command : `cd '${workdir.replaceAll("'", "'\\''")}' && ${input.command}`;
+    // opencode counts milliseconds, OMP seconds.
+    const timeout = "timeout" in input && typeof input.timeout === "number" ? { timeout: Math.ceil(input.timeout / 1000) } : {};
+    return { name: "bash", arguments: { command, ...timeout } };
+  }
+  return undefined;
+}
+
+function parseToolCalls(text: string): OmpToolCall[] {
   const trimmed = text.trim();
   const tagRegex = /<omp_tool_call>([\s\S]*?)<\/omp_tool_call>/g;
   const matches = [...trimmed.matchAll(tagRegex)];
@@ -437,7 +489,7 @@ function parseToolCalls(text: string): Array<{ name: string; arguments: Record<s
   return parseToolCallJson(trimmed);
 }
 
-function parseToolCallJson(raw: string): Array<{ name: string; arguments: Record<string, unknown> }> {
+function parseToolCallJson(raw: string): OmpToolCall[] {
   let value: unknown;
   try { value = JSON.parse(raw.trim()); } catch { return []; }
 
@@ -447,7 +499,7 @@ function parseToolCallJson(raw: string): Array<{ name: string; arguments: Record
       ? value.tool_calls
       : [value];
 
-  const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+  const calls: OmpToolCall[] = [];
   for (const candidate of candidates) {
     if (candidate === null || typeof candidate !== "object") continue;
     let name: string | undefined;
@@ -468,14 +520,14 @@ function parseToolCallJson(raw: string): Array<{ name: string; arguments: Record
 // SSE parsing
 // ---------------------------------------------------------------------------
 
-function parseSseBlocks(raw: string): Array<{ type: string; properties: unknown }> {
-  const events: Array<{ type: string; properties: unknown }> = [];
+function parseSseBlocks(raw: string): OcEvent[] {
+  const events: OcEvent[] = [];
   for (const block of raw.split(/\n\n/)) {
     const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
     if (!dataLine) continue;
     try {
-      const ev = JSON.parse(dataLine.slice(5).trim()) as { type?: unknown; properties?: unknown };
-      if (typeof ev.type === "string") events.push({ type: ev.type, properties: ev.properties ?? {} });
+      const ev = JSON.parse(dataLine.slice(5).trim()) as { type?: unknown; data?: OcEventData };
+      if (typeof ev.type === "string") events.push({ type: ev.type, data: ev.data ?? {} });
     } catch { /* skip malformed */ }
   }
   return events;
@@ -515,14 +567,15 @@ function streamOpenCode(
     let reasoningContentIndex = -1;
     let accumulatedText = "";
     let sessionId: string | undefined;
+    let turnEnded = false;
     let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const prompt = buildPrompt(context);
 
-    const assistantMsgIds = new Set<string>();
-    const pendingDeltas = new Map<string, string[]>();
-    const pendingReasoningDeltas = new Map<string, string[]>();
-    const partTextById = new Map<string, string>();
-    const reasoningTextById = new Map<string, string>();
+    const textByFragment = new Map<string, string>();
+    const reasoningByFragment = new Map<string, string>();
+    const nativeNames = new Map<string, string>();
+    const nativeCalls = new Map<string, OmpToolCall>();
+    let handedOver = false;
 
     const handleReasoningDelta = (delta: string): void => {
       if (!delta) return;
@@ -534,17 +587,6 @@ function streamOpenCode(
       const block = (output.content as unknown[])[reasoningContentIndex] as { thinking: string };
       block.thinking += delta;
       stream.push({ type: "thinking_delta", contentIndex: reasoningContentIndex, delta, partial: output });
-    };
-
-    const dispatchReasoning = (msgId: string, delta: string): void => {
-      if (!delta) return;
-      if (assistantMsgIds.has(msgId)) {
-        handleReasoningDelta(delta);
-      } else {
-        const buf = pendingReasoningDeltas.get(msgId) ?? [];
-        buf.push(delta);
-        pendingReasoningDeltas.set(msgId, buf);
-      }
     };
 
     const handleTextDelta = (delta: string): void => {
@@ -578,37 +620,26 @@ function streamOpenCode(
       }
     };
 
-    const dispatchDelta = (msgId: string, delta: string): void => {
+    /** Forwards what a delta, or an `ended` event's full text, adds to the fragment it belongs to. */
+    const advance = (seen: Map<string, string>, data: OcEventData, emit: (delta: string) => void): void => {
+      const key = `${data.assistantMessageID}:${data.ordinal}`;
+      const previous = seen.get(key) ?? "";
+      const delta = data.delta ?? data.text?.slice(previous.length) ?? "";
       if (!delta) return;
-      if (assistantMsgIds.has(msgId)) {
-        handleTextDelta(delta);
-      } else {
-        const buf = pendingDeltas.get(msgId) ?? [];
-        buf.push(delta);
-        pendingDeltas.set(msgId, buf);
-      }
-    };
-
-    const flushPending = (msgId: string): void => {
-      const pendingText = pendingDeltas.get(msgId);
-      if (pendingText) {
-        pendingDeltas.delete(msgId);
-        for (const delta of pendingText) handleTextDelta(delta);
-      }
-      const pendingReasoning = pendingReasoningDeltas.get(msgId);
-      if (pendingReasoning) {
-        pendingReasoningDeltas.delete(msgId);
-        for (const delta of pendingReasoning) handleReasoningDelta(delta);
-      }
+      seen.set(key, previous + delta);
+      emit(delta);
     };
 
     const cleanup = async () => {
       sseReader?.cancel().catch(() => undefined);
-      if (sessionId) {
-        const baseUrl = ocServer?.url;
-        if (baseUrl) {
-          await fetch(`${baseUrl}/session/${sessionId}`, { method: "DELETE" }).catch(() => undefined);
+      const server = ocServer;
+      if (sessionId && server) {
+        const session = `${server.url}/api/session/${sessionId}`;
+        // DELETE alone leaves a running session working: a retry loop keeps calling the provider. Interrupt it first.
+        if (!turnEnded) {
+          await fetch(`${session}/interrupt`, { method: "POST", headers: server.headers }).catch(() => undefined);
         }
+        await fetch(session, { method: "DELETE", headers: server.headers }).catch(() => undefined);
         sessionId = undefined;
       }
     };
@@ -616,49 +647,45 @@ function streamOpenCode(
     try {
       stream.push({ type: "start", partial: output });
 
-      const baseUrl = await ensureServer();
+      const server = await ensureServer();
+      const slashIdx = _model.id.indexOf("/");
+      const providerID = slashIdx >= 0 ? _model.id.slice(0, slashIdx) : _model.id;
+      const modelID = slashIdx >= 0 ? _model.id.slice(slashIdx + 1) : _model.id;
 
-      const sessResp = await fetch(`${baseUrl}/session`, {
+      const sessResp = await fetch(`${server.url}/api/session`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
+        headers: server.headers,
+        body: JSON.stringify({ agent: AGENT_ID, model: { providerID, id: modelID }, location: { directory: server.dir } }),
       });
-      if (!sessResp.ok) throw new Error(`session create failed: ${sessResp.status}`);
-      const sess = await sessResp.json() as { id: string };
-      sessionId = sess.id;
+      if (!sessResp.ok) throw new Error(`session create failed: ${sessResp.status} ${await sessResp.text()}`);
+      const created = (await sessResp.json()) as { data?: { id?: string } };
+      sessionId = created.data?.id;
+      if (!sessionId) throw new Error("session create returned no session id");
 
       const sseAbort = new AbortController();
       const onAbort = () => sseAbort.abort();
       options?.signal?.addEventListener("abort", onAbort, { once: true });
 
-      const evtResp = await fetch(`${baseUrl}/event`, { signal: sseAbort.signal });
+      // Subscribe before prompting: earlier events are not replayed.
+      const evtResp = await fetch(`${server.url}/api/event`, { headers: server.headers, signal: sseAbort.signal });
+      if (!evtResp.ok) throw new Error(`event stream failed: ${evtResp.status}`);
       sseReader = evtResp.body!.getReader();
 
-      const slashIdx = _model.id.indexOf("/");
-      const providerID = slashIdx >= 0 ? _model.id.slice(0, slashIdx) : _model.id;
-      const modelID = slashIdx >= 0 ? _model.id.slice(slashIdx + 1) : _model.id;
-
-      const promptResp = await fetch(`${baseUrl}/session/${sessionId}/prompt_async`, {
+      const promptResp = await fetch(`${server.url}/api/session/${sessionId}/prompt`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: { providerID, modelID },
-          agent: AGENT_ID,
-          tools: DISABLED_TOOLS,
-          parts: [{ type: "text", text: prompt }],
-        }),
+        headers: server.headers,
+        body: JSON.stringify({ text: prompt }),
       });
-      if (!promptResp.ok) throw new Error(`prompt_async failed: ${promptResp.status}`);
+      if (!promptResp.ok) throw new Error(`prompt failed: ${promptResp.status} ${await promptResp.text()}`);
 
       const dec = new TextDecoder();
       let sseRemainder = "";
-      let done = false;
 
-      while (!done) {
+      while (!turnEnded && !handedOver) {
         if (options?.signal?.aborted) throw new Error("Request was aborted");
 
         const { done: rdDone, value } = await sseReader.read();
-        if (rdDone) break;
+        if (rdDone) throw new Error("opencode: the event stream ended before the turn did");
 
         sseRemainder += dec.decode(value, { stream: true });
         const blockBoundary = sseRemainder.lastIndexOf("\n\n");
@@ -667,46 +694,46 @@ function streamOpenCode(
         const toProcess = sseRemainder.slice(0, blockBoundary + 2);
         sseRemainder = sseRemainder.slice(blockBoundary + 2);
 
-        for (const ev of parseSseBlocks(toProcess)) {
-          if (ev.type === "message.updated") {
-            const props = ev.properties as OcMessageUpdated;
-            if (props.info.sessionID === sessionId && props.info.role === "assistant") {
-              assistantMsgIds.add(props.info.id);
-              flushPending(props.info.id);
+        for (const { type, data } of parseSseBlocks(toProcess)) {
+          if (data.sessionID !== sessionId) continue;
+          if (type === "session.text.delta" || type === "session.text.ended") {
+            advance(textByFragment, data, handleTextDelta);
+          } else if (type === "session.reasoning.delta" || type === "session.reasoning.ended") {
+            advance(reasoningByFragment, data, handleReasoningDelta);
+          } else if (type === "session.tool.input.started") {
+            if (data.id && data.name) nativeNames.set(data.id, data.name);
+          } else if (type === "session.tool.called") {
+            const call = data.id ? ompCallFor(nativeNames.get(data.id), data.input, server.dir) : undefined;
+            if (call && context.tools?.some((tool) => tool.name === call.name)) nativeCalls.set(data.id!, call);
+          } else if (type === "permission.asked") {
+            // A call OMP takes over stays pending until the session is interrupted. The model hears about any other;
+            // without a message, opencode would end the turn as if the user had stopped it.
+            if (nativeCalls.has(data.source?.id ?? "")) continue;
+            const replied = await fetch(`${server.url}/api/session/${sessionId}/permission/${data.id}/reply`, {
+              method: "POST",
+              headers: server.headers,
+              body: JSON.stringify({ decision: "reject", message: `Permission denied: ${data.action}` }),
+            });
+            if (!replied.ok) throw new Error(`permission reply failed: ${replied.status} ${await replied.text()}`);
+          } else if (type === "session.step.streamed" && nativeCalls.size > 0) {
+            // The model's step is complete, and its calls wait for an approval that never comes.
+            handedOver = true;
+            break;
+          } else if (type === "session.execution.succeeded") {
+            turnEnded = true;
+            break;
+          } else if (type === "session.execution.failed") {
+            // End with opencode's error, not an empty reply.
+            turnEnded = true;
+            throw new Error(sessionErrorText(data));
+          } else if (type === "session.execution.interrupted") {
+            turnEnded = true;
+            throw new Error(`opencode: the turn was interrupted (${data.reason})`);
+          } else if (type === "session.retry.scheduled") {
+            // A limit only the user can lift, or a long wait, ends the turn instead of sitting out the retries.
+            if (USER_ACTION_ERRORS[data.error?.type ?? ""] || (data.at ?? 0) - Date.now() > RETRY_WAIT_LIMIT_MS) {
+              throw new Error(sessionErrorText(data));
             }
-          } else if (ev.type === "message.part.delta") {
-            const props = ev.properties as OcPartDelta;
-            if (props.sessionID !== sessionId || !props.delta) continue;
-            if (props.field === "text") {
-              const prev = partTextById.get(props.partID) ?? "";
-              partTextById.set(props.partID, prev + props.delta);
-              dispatchDelta(props.messageID, props.delta);
-            } else if (props.field === "reasoning") {
-              const prev = reasoningTextById.get(props.partID) ?? "";
-              reasoningTextById.set(props.partID, prev + props.delta);
-              dispatchReasoning(props.messageID, props.delta);
-            }
-          } else if (ev.type === "message.part.updated") {
-            const props = ev.properties as OcPartUpdatedProps;
-            if (props.part.sessionID !== sessionId) continue;
-            if (props.part.type === "text") {
-              const partId = props.part.id;
-              const fullText = props.part.text;
-              const prev = partTextById.get(partId) ?? "";
-              const delta = props.delta ?? (fullText !== undefined ? fullText.slice(prev.length) : "");
-              partTextById.set(partId, fullText ?? prev + delta);
-              dispatchDelta(props.part.messageID, delta);
-            } else if (props.part.type === "reasoning") {
-              const partId = props.part.id;
-              const fullText = props.part.text;
-              const prev = reasoningTextById.get(partId) ?? "";
-              const delta = props.delta ?? (fullText !== undefined ? fullText.slice(prev.length) : "");
-              reasoningTextById.set(partId, fullText ?? prev + delta);
-              dispatchReasoning(props.part.messageID, delta);
-            }
-          } else if (ev.type === "session.idle") {
-            const props = ev.properties as OcSessionIdle;
-            if (props.sessionID === sessionId) { done = true; break; }
           }
         }
       }
@@ -723,7 +750,8 @@ function streamOpenCode(
         stream.push({ type: "thinking_end", contentIndex: reasoningContentIndex, content: block.thinking, partial: output });
       }
 
-      const toolCalls = parseToolCalls(accumulatedText);
+      const markerCalls = parseToolCalls(accumulatedText);
+      const toolCalls = markerCalls.length > 0 ? markerCalls : [...nativeCalls.values()];
       if (toolCalls.length > 0) {
         if (st.textMode === "streaming") {
           stream.push({ type: "text_end", contentIndex: st.textContentIndex, content: accumulatedText, partial: output });
